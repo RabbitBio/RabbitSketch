@@ -450,19 +450,13 @@ void FastKMV::update(const char* seq, uint64_t length) {
 //   Scalar fallback for remainder / small sketches.
 // ═══════════════════════════════════════════════════════════════════════════
 
-double FastKMV::jaccard(const FastKMV& other, double min_jaccard) const {
-    detail::validateJaccardThreshold(min_jaccard);
-    metadata().requireSameFamily(other.metadata(), "FastKMV::jaccard",
-                                 /*allow_resolution_change=*/true);
-    ensureSorted();
-    other.ensureSorted();
-
-    const uint64_t* __restrict__ a = vals_.get();
-    const uint64_t* __restrict__ b = other.vals_.get();
-    const uint64_t k  = std::min<uint32_t>(k_, other.k_);
-    const uint64_t sa = std::min<uint64_t>(size_, k);
-    const uint64_t sb = std::min<uint64_t>(other.size_, k);
-
+namespace {
+// Shared with the ordinary API: retain the native union-bottom-K estimator,
+// SIMD prefix handling, early-rejection bounds and floating-point operation order.
+double fastkmvJaccardNative(const uint64_t* __restrict__ a,
+                            const uint64_t* __restrict__ b,
+                            uint64_t k, uint64_t sa, uint64_t sb,
+                            double min_jaccard) {
     if (sa == 0 || sb == 0) return 0.0;
 
     // Jaccard-threshold prefilter (active iff min_jaccard > 0):
@@ -599,6 +593,57 @@ double FastKMV::jaccard(const FastKMV& other, double min_jaccard) const {
 
     return (distinct > 0) ? static_cast<double>(common) / static_cast<double>(distinct)
                           : 0.0;
+}
+} // namespace
+
+double FastKMV::jaccard(const FastKMV& other, double min_jaccard) const {
+    detail::validateJaccardThreshold(min_jaccard);
+    metadata().requireSameFamily(other.metadata(), "FastKMV::jaccard",
+                                 /*allow_resolution_change=*/true);
+    ensureSorted();
+    other.ensureSorted();
+    const uint64_t k = std::min<uint32_t>(k_, other.k_);
+    return fastkmvJaccardNative(vals_.get(), other.vals_.get(), k,
+        std::min<uint64_t>(size_, k), std::min<uint64_t>(other.size_, k),
+        min_jaccard);
+}
+
+PreparedFastKMVPairs::PreparedFastKMVPairs(
+    const std::vector<FastKMV*>& sketches, double max_distance) {
+    detail::validateDistanceThreshold(max_distance);
+    views_.reserve(sketches.size());
+    Rank::RankMetadata family;
+    for (const FastKMV* sketch : sketches) {
+        if (sketch == nullptr)
+            throw std::invalid_argument("PreparedFastKMVPairs received null");
+        if (!sketch->isSealed())
+            throw std::invalid_argument("PreparedFastKMVPairs requires finalized sketches");
+        const auto meta = sketch->metadata();
+        if (views_.empty()) {
+            family = meta;
+            k_ = sketch->getK();
+            kmer_size_ = sketch->getKmerSize();
+            min_jaccard_ = detail::minimumJaccardForMashDistance(max_distance, kmer_size_);
+        } else {
+            family.requireSameFamily(meta, "PreparedFastKMVPairs");
+        }
+        views_.push_back({sketch->getRegisters(), sketch->size()});
+    }
+}
+
+double PreparedFastKMVPairs::jaccard(size_t left, size_t right) const {
+    const View& a = views_.at(left);
+    const View& b = views_.at(right);
+    return fastkmvJaccardNative(a.data, b.data, k_,
+        std::min<uint64_t>(a.size, k_), std::min<uint64_t>(b.size, k_), min_jaccard_);
+}
+
+double PreparedFastKMVPairs::distance(size_t left, size_t right) const {
+    const double j = jaccard(left, right);
+    if (j <= 0.0) return std::numeric_limits<double>::infinity();
+    if (j >= 1.0) return 0.0;
+    const double ratio = 2.0 * j / (1.0 + j);
+    return -std::log(ratio) / static_cast<double>(kmer_size_);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

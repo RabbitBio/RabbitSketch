@@ -1,3 +1,7 @@
+#ifndef RABBITSKETCH_KSSD_H
+#define RABBITSKETCH_KSSD_H
+#include <cstddef>
+#include <limits>
 #include <iostream>
 #include <vector>
 #include <stdint.h>
@@ -95,3 +99,32 @@ using namespace std;
 //void index_dist(vector<sketch_t>& ref_sketches, sketchInfo_t& ref_info, string refSketchOut, vector<sketch_t>& query_sketches, string outputFile, int kmer_size, double maxDist, uint64_t maxNeighbor, bool isNeighbor, int isContainment, int numThreads);
 //void dist(vector<sketch_t>& ref_sketches, vector<sketch_t>& query_sketches, string outputFile, int kmer_size, double maxDist, int numThreads);
 
+
+namespace Sketch {
+class Kssd;
+/**
+ * Zero-copy, same-configuration batch of finalized KSSD sketches.
+ * Sources, including their public hash vectors, must remain alive and unchanged
+ * for the lifetime of this view. Preparation checks tuple width, parameters,
+ * shuffle, seed and drlevel once; mixed resolutions use the ordinary API.
+ * Const queries are thread-safe and retain the original left/right order.
+ * jaccard() uses the pruning threshold derived from max_distance; +infinity
+ * selects the unfiltered native estimator, including its empty-set convention.
+ */
+class PreparedKssdPairs {
+public:
+    explicit PreparedKssdPairs(
+        const std::vector<Kssd*>& sketches,
+        double max_distance = std::numeric_limits<double>::infinity());
+    size_t size() const noexcept { return views_.size(); }
+    double jaccard(size_t left, size_t right) const;
+    double distance(size_t left, size_t right) const;
+private:
+    struct View { const uint64_t* data64; const uint32_t* data32; size_t size; };
+    std::vector<View> views_;
+    bool use64_ = false;
+    int kmer_size_ = 0;
+    double min_jaccard_ = 0.0;
+};
+} // namespace Sketch
+#endif // RABBITSKETCH_KSSD_H

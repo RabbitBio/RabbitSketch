@@ -531,6 +531,70 @@ double HyperLogLog::jaccard_index(const HyperLogLog &h2) const {
 	return std::max(0., ret);
 }
 
+HyperLogLog::PairwiseBatch HyperLogLog::preparePairwiseBatch(
+	const std::vector<const HyperLogLog*>& sketches) {
+	PairwiseBatch batch;
+	for (const HyperLogLog* sketch : sketches) {
+		if (sketch == nullptr)
+			throw std::invalid_argument(
+				"HyperLogLog::preparePairwiseBatch received a null sketch");
+	}
+	if (!sketches.empty()) {
+		const HyperLogLog& first = *sketches.front();
+		const auto reference = first.metadata();
+		for (const HyperLogLog* sketch : sketches) {
+			reference.requireSameFamily(sketch->metadata(),
+				"HyperLogLog::preparePairwiseBatch");
+			if (sketch->estim_ != first.estim_ || sketch->jestim_ != first.jestim_)
+				throw std::invalid_argument(
+					"HyperLogLog::preparePairwiseBatch requires identical estimators");
+		}
+	}
+	batch.sketches_ = sketches;
+	batch.cardinalities_.reserve(sketches.size());
+	for (const HyperLogLog* sketch : sketches) {
+		if (sketch->is_calculated_) {
+			batch.cardinalities_.push_back(sketch->value_);
+			continue;
+		}
+		const auto counts = sketch->sum_counts(sketch->core_);
+		// Match ertl_joint's cold-cache path as well as its warm-cache path.
+		// In particular, a subclass may choose a non-default marginal estimator.
+		batch.cardinalities_.push_back(
+			sketch->jestim_ == JointEstimationMethod::ERTL_JOINT_MLE
+			? sketch->ertl_ml_estimate(counts, sketch->p(), sketch->q(), 1e-2)
+			: sketch->calculate_estimate(counts, sketch->estim_, sketch->m(),
+				sketch->p(), sketch->alpha(), 1e-2));
+	}
+	return batch;
+}
+
+double HyperLogLog::PairwiseBatch::jaccard(size_t left, size_t right) const {
+	const HyperLogLog& a = *sketches_.at(left);
+	const HyperLogLog& b = *sketches_.at(right);
+	if (a.jestim_ == JointEstimationMethod::ERTL_JOINT_MLE) {
+		std::array<uint32_t, 64> c1{}, c2{}, cu{}, ceq{}, cg1{}, cg2{};
+		a.compTwoSketch(a.core_, b.core_, c1, c2, cu, cg1, cg2, ceq);
+		const auto full_cmps = a.ertl_joint_from_counts(
+			cu, cg1, cg2, ceq, cardinalities_[left], cardinalities_[right]);
+		const double denom = full_cmps[0] + full_cmps[1] + full_cmps[2];
+		if (denom <= 0.) return 0.;
+		return full_cmps[2] / denom;
+	}
+	// The non-joint path needs only the integer histogram of the register max.
+	// It retains union_size's estimator and arithmetic without a union copy.
+	std::array<uint32_t, 64> counts{};
+	for (size_t i = 0; i < a.core_.size(); ++i) {
+		const uint8_t rank = std::max(a.core_[i], b.core_[i]);
+		++counts[rank >= 64 ? 63u : rank];
+	}
+	const double us = a.calculate_estimate(counts, a.estim_, a.m(),
+	                                      a.p(), a.alpha(), 1e-2);
+	if (us <= 0.) return 0.;
+	const double ret = (cardinalities_[left] + cardinalities_[right] - us) / us;
+	return std::max(0., ret);
+}
+
 template<typename T>
 double HyperLogLog::ertl_ml_estimate(const T& c, unsigned p, unsigned q, double relerr) const {
 	/*
@@ -616,8 +680,6 @@ std::array<double, 3> HyperLogLog::ertl_joint(const HllType &h1, const HllType &
 		return ret;
 	}
 	//    using ertl_ml_estimate;
-	auto p = h1.p();
-	auto q = h1.q();
 	std::array<uint32_t, 64> c1{0}, c2{0}, cu{0}, ceq{0}, cg1{0}, cg2{0};
 	//TODO: K->C5
 	//joint_unroller ju;
@@ -625,12 +687,24 @@ std::array<double, 3> HyperLogLog::ertl_joint(const HllType &h1, const HllType &
 	compTwoSketch(h1.core(), h2.core(), c1, c2, cu, cg1, cg2, ceq);
 	const double cAX = h1.get_is_ready() ? h1.creport() : ertl_ml_estimate(c1, h1.p(), h1.q(), 1e-2);
 	const double cBX = h2.get_is_ready() ? h2.creport() : ertl_ml_estimate(c2, h2.p(), h2.q(), 1e-2);
-	const double cABX = ertl_ml_estimate(cu, h1.p(), h1.q(), 1e-2);
+	return h1.ertl_joint_from_counts(cu, cg1, cg2, ceq, cAX, cBX);
+}
+
+std::array<double, 3> HyperLogLog::ertl_joint_from_counts(
+	const std::array<uint32_t, 64>& cu,
+	const std::array<uint32_t, 64>& cg1,
+	const std::array<uint32_t, 64>& cg2,
+	const std::array<uint32_t, 64>& ceq,
+	double cAX, double cBX) const {
+	const auto p = this->p();
+	const auto q = this->q();
+	std::array<double, 3> ret;
+	const double cABX = ertl_ml_estimate(cu, p, q, 1e-2);
 	// std::fprintf(stderr, "Made initials: %lf, %lf, %lf\n", cAX, cBX, cABX);
 	std::array<uint32_t, 64> countsAXBhalf;
 	std::array<uint32_t, 64> countsBXAhalf;
-	countsAXBhalf[q] = h1.m();
-	countsBXAhalf[q] = h1.m();
+	countsAXBhalf[q] = m();
+	countsBXAhalf[q] = m();
 	for(unsigned _q = 0; _q < q; ++_q) {
 		// Handle AXBhalf
 		countsAXBhalf[_q] = cg1[_q] + ceq[_q] + cg2[_q + 1];

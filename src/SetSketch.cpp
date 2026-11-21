@@ -191,8 +191,8 @@ SetSketch::SetSketch(int np, double base, double a, int kmerlen,
     : track_witnesses_(track_witnesses), np_(np), q_(62), base_(base), a_(a),
       min_reg_(0), value_(0.0), is_calculated_(0), kmerLen_(kmerlen),
       seed_(seed) {
-  if (np < 4 || np > 16)
-    throw std::invalid_argument("SetSketch precision must be in [4, 16]");
+  if (np < 4 || np > 17)
+    throw std::invalid_argument("SetSketch precision must be in [4, 17]");
   if (!(base > 1.0) || !std::isfinite(base))
     throw std::invalid_argument("SetSketch base must be finite and greater than 1");
   if (!(a > 0.0) || !std::isfinite(a))
@@ -297,6 +297,11 @@ void SetSketch::add_slow(uint64_t hashval) {
 // ── Cardinality: SIMD gather from base_inv_pow_ table ─────────────────────────
 void SetSketch::ensure_cardinality() const {
   if (is_calculated_) return;
+  value_ = calculate_cardinality();
+  is_calculated_ = 1;
+}
+
+double SetSketch::calculate_cardinality() const {
   const size_t sz = core_.size();
   const double* __restrict__ tbl = base_inv_pow_;
   const uint8_t* __restrict__ c = core_.data();
@@ -342,9 +347,8 @@ void SetSketch::ensure_cardinality() const {
       (sum > 1e-300) ? factor_ / sum : 0.0;
   std::array<size_t, 64> histogram{};
   for (const uint8_t rank : core_) ++histogram[rank];
-  value_ = setsketch_partitioned_cardinality_mle(
+  return setsketch_partitioned_cardinality_mle(
       histogram, sz, base_, a_, q_, harmonic_estimate);
-  is_calculated_ = 1;
 }
 
 double SetSketch::cardinality() const {
@@ -531,6 +535,38 @@ double SetSketch::jaccard_index_mle(const SetSketch& other) const {
   return setsketch_mle_kernel(core_.data(), other.core_.data(), m,
                               base_inv_pow_, factor_,
                               c1, c2, base_, q_);
+}
+
+SetSketch::PairwiseBatch SetSketch::preparePairwiseBatch(
+    const std::vector<const SetSketch*>& sketches) {
+  PairwiseBatch batch;
+  for (const SetSketch* sketch : sketches) {
+    if (sketch == nullptr)
+      throw std::invalid_argument(
+          "SetSketch::preparePairwiseBatch received a null sketch");
+  }
+  if (!sketches.empty()) {
+    const auto reference = sketches.front()->metadata();
+    for (const SetSketch* sketch : sketches)
+      reference.requireSameFamily(sketch->metadata(),
+                                  "SetSketch::preparePairwiseBatch");
+  }
+  batch.sketches_ = sketches;
+  batch.cardinalities_.reserve(sketches.size());
+  for (const SetSketch* sketch : sketches)
+    batch.cardinalities_.push_back(sketch->is_calculated_
+        ? sketch->value_ : sketch->calculate_cardinality());
+  return batch;
+}
+
+double SetSketch::PairwiseBatch::jaccard(size_t left, size_t right) const {
+  const SetSketch& a = *sketches_.at(left);
+  const SetSketch& b = *sketches_.at(right);
+  return setsketch_mle_kernel(a.core_.data(), b.core_.data(),
+                              static_cast<int>(a.core_.size()),
+                              a.base_inv_pow_, a.factor_,
+                              cardinalities_[left], cardinalities_[right],
+                              a.base_, a.q_);
 }
 
 // ── Static MLE entry point for flat-cores all-pairs hot paths ────────────────

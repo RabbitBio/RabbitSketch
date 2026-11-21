@@ -133,6 +133,38 @@ void testSevenBackends() {
     }
 }
 
+void testSetSketchPrecisionLimits() {
+    for (uint32_t precision : {4u, 17u}) {
+        auto config = configuration(Algorithm::SetSketch);
+        config.resolution = precision;
+        config.validate();
+        const SetSketch native(static_cast<int>(precision), 2.0, 5.0,
+                               config.kmer_size, false, config.seed);
+        check(native.getCore().size() == (size_t(1) << precision),
+              "SetSketch legal boundary has the wrong register count");
+        const auto restored = SetSketch::fromRegisters(
+            precision, 2.0, 5.0, config.kmer_size, config.seed, native.getCore());
+        check(restored.getCore() == native.getCore() &&
+              restored.metadata().resolution == precision,
+              "SetSketch legal boundary did not restore its register state");
+        const auto built = build(config, {});
+        check(built.metadata().resolution == precision &&
+              built.storeHashes().size() == (size_t(1) << precision),
+              "Unified builder rejected a legal SetSketch precision boundary");
+    }
+    for (uint32_t precision : {3u, 18u}) {
+        auto config = configuration(Algorithm::SetSketch);
+        config.resolution = precision;
+        rejects<std::invalid_argument>([&] { config.validate(); },
+                                       "SetSketch config accepted an invalid precision boundary");
+        rejects<std::invalid_argument>([&] { SetSketch invalid(static_cast<int>(precision)); },
+                                       "SetSketch constructor accepted an invalid precision boundary");
+        rejects<std::invalid_argument>([&] {
+            SetSketch::fromRegisters(precision, 2.0, 5.0, config.kmer_size, config.seed, {});
+        }, "SetSketch restoration accepted an invalid precision boundary");
+    }
+}
+
 void testSetSketchRefinement() {
     // Coarse rank-zero partitions can contribute nonzero ranks after folding.
     for (const double base : {1.1, 2.0, 3.0}) {
@@ -277,6 +309,7 @@ void testEmptyAndInvalid() {
 int main() {
     try {
         testSevenBackends();
+        testSetSketchPrecisionLimits();
         testSetSketchRefinement();
         testBinDashState();
         testProbMinHashProjection();

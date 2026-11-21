@@ -1,6 +1,7 @@
 #include "api/OpenMPCompat.h"
 #include "Sketch.h"
 #include "KssdBuild.h"
+#include "Kssd.h"
 #include "estimators/SimilarityThreshold.h"
 #include <mutex>
 #include <tuple>
@@ -982,6 +983,30 @@ namespace Sketch{
 		return jaccard(kssd, 0.0);
 	}
 
+    namespace {
+    inline int kssdNativeIntersection(const uint64_t* a, int sa,
+                                      const uint64_t* b, int sb, uint64_t need) {
+        return kssd_intersect64(a, sa, b, sb, need);
+    }
+    inline int kssdNativeIntersection(const uint32_t* a, int sa,
+                                      const uint32_t* b, int sb, uint64_t need) {
+        return kssd_intersect32(a, sa, b, sb, need);
+    }
+    template<class Hash>
+    double kssdJaccardNative(const Hash* a, size_t size_a,
+                             const Hash* b, size_t size_b, double min_jaccard) {
+        if (size_a == 0 || size_b == 0) return 0.0;
+        const int sa = static_cast<int>(size_a);
+        const int sb = static_cast<int>(size_b);
+        const uint64_t total = static_cast<uint64_t>(sa) + sb;
+        const uint64_t need = detail::minimumMatchesSetJaccard(min_jaccard, total);
+        if (static_cast<uint64_t>(std::min(sa, sb)) < need) return 0.0;
+        const int common = kssdNativeIntersection(a, sa, b, sb, need);
+        const uint64_t denom = total - common;
+        return denom > 0 ? static_cast<double>(common) / denom : 0.0;
+    }
+    } // namespace
+
 	double Kssd::jaccard(Kssd* kssd, double min_jaccard)
 	{
 		detail::validateJaccardThreshold(min_jaccard);
@@ -1002,32 +1027,78 @@ namespace Sketch{
 		if (use64 != kssd->use64)
 			throw std::logic_error(
 				"Kssd::jaccard: equal drlevel selected different tuple widths");
-		if (use64) {
-			const auto& a = getHashes64();
-			const auto& b = kssd->getHashes64();
-			if (a.empty() || b.empty()) return 0.0;
-			const int sa = static_cast<int>(a.size());
-			const int sb = static_cast<int>(b.size());
-			const uint64_t total = static_cast<uint64_t>(sa) + sb;
-			const uint64_t need = detail::minimumMatchesSetJaccard(min_jaccard, total);
-			if (static_cast<uint64_t>(std::min(sa, sb)) < need) return 0.0;
-			const int common = kssd_intersect64(a.data(), sa, b.data(), sb, need);
-			const uint64_t denom = total - common;
-			return denom > 0 ? static_cast<double>(common) / denom : 0.0;
-		} else {
-			const auto& a = getHashes();
-			const auto& b = kssd->getHashes();
-			if (a.empty() || b.empty()) return 0.0;
-			const int sa = static_cast<int>(a.size());
-			const int sb = static_cast<int>(b.size());
-			const uint64_t total = static_cast<uint64_t>(sa) + sb;
-			const uint64_t need = detail::minimumMatchesSetJaccard(min_jaccard, total);
-			if (static_cast<uint64_t>(std::min(sa, sb)) < need) return 0.0;
-			const int common = kssd_intersect32(a.data(), sa, b.data(), sb, need);
-			const uint64_t denom = total - common;
-			return denom > 0 ? static_cast<double>(common) / denom : 0.0;
-		}
-	}
+        if (use64) {
+            const auto& a = getHashes64();
+            const auto& b = kssd->getHashes64();
+            return kssdJaccardNative(a.data(), a.size(), b.data(), b.size(), min_jaccard);
+        } else {
+            const auto& a = getHashes();
+            const auto& b = kssd->getHashes();
+            return kssdJaccardNative(a.data(), a.size(), b.data(), b.size(), min_jaccard);
+        }
+    }
+
+    PreparedKssdPairs::PreparedKssdPairs(
+        const std::vector<Kssd*>& sketches, double max_distance) {
+        detail::validateDistanceThreshold(max_distance);
+        views_.reserve(sketches.size());
+        Rank::RankMetadata family;
+        const Kssd* first = nullptr;
+        for (const Kssd* sketch : sketches) {
+            if (sketch == nullptr)
+                throw std::invalid_argument("PreparedKssdPairs received null");
+            if (!sketch->isSealed())
+                throw std::invalid_argument("PreparedKssdPairs requires finalized sketches");
+            const auto meta = sketch->metadata();
+            if (views_.empty()) {
+                first = sketch;
+                family = meta;
+                use64_ = sketch->get_half_k() - sketch->get_drlevel() > 8;
+                kmer_size_ = 2 * sketch->get_half_k();
+                min_jaccard_ = max_distance >= 1.0 ? 0.0 :
+                    detail::minimumJaccardForMashDistance(max_distance, kmer_size_);
+            } else {
+                // Retain the ordinary API's exact parameter checks as well
+                // as the common metadata contract, without hashing away the
+                // original half-k/sub-k/shuffle comparisons.
+                if (first->get_half_k() != sketch->get_half_k() ||
+                    first->get_half_subk() != sketch->get_half_subk() ||
+                    first->get_drlevel() != sketch->get_drlevel() ||
+                    first->getShuffleFingerprint() != sketch->getShuffleFingerprint())
+                    throw std::invalid_argument("PreparedKssdPairs requires identical KSSD parameters and shuffle");
+                family.requireSameFamily(meta, "PreparedKssdPairs");
+            }
+            if (use64_) {
+                const auto& values = sketch->getHashes64();
+                views_.push_back({values.data(), nullptr, values.size()});
+            } else {
+                const auto& values = sketch->getHashes();
+                views_.push_back({nullptr, values.data(), values.size()});
+            }
+        }
+    }
+
+    double PreparedKssdPairs::jaccard(size_t left, size_t right) const {
+        const View& a = views_.at(left);
+        const View& b = views_.at(right);
+        return use64_
+            ? kssdJaccardNative(a.data64, a.size, b.data64, b.size, min_jaccard_)
+            : kssdJaccardNative(a.data32, a.size, b.data32, b.size, min_jaccard_);
+    }
+
+    double PreparedKssdPairs::distance(size_t left, size_t right) const {
+        double distance = 1.0;
+        double jaccard_ = jaccard(left, right);
+        if (jaccard_ == 0.0 && min_jaccard_ > 0.0)
+            return std::numeric_limits<double>::infinity();
+        if (jaccard_ == 0.0)
+            distance = 1.0;
+        else if (jaccard_ == 1.0)
+            distance = 0.0;
+        else
+            distance = -1.0 / (double)kmer_size_ * log((2 * jaccard_) / (1.0 + jaccard_));
+        return distance;
+    }
 
 	double Kssd::distance(Kssd* kssd)
 	{

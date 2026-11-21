@@ -101,9 +101,9 @@ void SketchConfig::validate() const {
             break;
         case Algorithm::SetSketch:
             if (sampling != SamplingMode::RegisterPrecision ||
-                resolution < 4 || resolution > 16)
+                resolution < 4 || resolution > 17)
                 throw std::invalid_argument(
-                    "SetSketch requires register precision in [4, 16]");
+                    "SetSketch requires register precision in [4, 17]");
             break;
         case Algorithm::KSSD:
             if (sampling != SamplingMode::KssdReduction ||

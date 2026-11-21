@@ -1464,81 +1464,70 @@ namespace Sketch
 	}
 
 
-	double MinHash::jaccard(MinHash * msh)
-	{
-		if (msh == nullptr)
-			throw std::invalid_argument("MinHash::jaccard received null");
-		metadata().requireSameFamily(
-			msh->metadata(), "MinHash::jaccard", true);
-		ensureHeapToListed();
-		msh->ensureHeapToListed();
+    namespace {
+    // Non-owning accessors preserve the native 32/64-bit dispatch. The public
+    // legacy MinHash construction API currently produces only 64-bit states.
+    struct MinHashNativeView {
+        const uint64_t* hashes64;
+        const uint32_t* hashes32;
+        int count;
+        bool wide;
+        int size() const { return count; }
+        bool get64() const { return wide; }
+        hash_u at(int index) const {
+            hash_u value;
+            if (wide) value.hash64 = hashes64[index];
+            else value.hash32 = hashes32[index];
+            return value;
+        }
+    };
+    double minHashJaccardNative(const MinHashNativeView& hashesSortedRef,
+                               const MinHashNativeView& hashesSortedQry,
+                               uint64_t sketchSize) {
 		uint64_t i = 0;
 		uint64_t j = 0;
 		uint64_t common = 0;
 		uint64_t denom = 0;
-		const HashList & hashesSortedRef = this->reference.hashesSorted;
-		const HashList & hashesSortedQry = msh->reference.hashesSorted;
-		//	cout << "the size of hashesSortedRef is: " << this->reference.hashesSorted.size() << endl;
-		//	cout << "the size of hashesSortedQry is: " << msh->reference.hashesSorted.size() << endl;
-		//	for(int index = 0; index < reference.hashesSorted.size(); index++){
-		//		if(use64)
-		//			cout << index << " " << reference.hashesSorted.at(index).hash64 << " " << msh->reference.hashesSorted.at(index).hash64 << endl;
-		//		else
-		//			cout << index << " " << reference.hashesSorted.at(index).hash32 << " " << msh->reference.hashesSorted.at(index).hash32 << endl;
-		//	}
 
 #if defined __AVX512F__ && defined __AVX512CD__
-		//	cerr << "the avx512 ===========================================" << endl;
 		if(hashesSortedRef.get64())
 		{
-			//cerr << "implement the 64bit avx512 addbyxxm " << endl;
-			common = u64_intersect_vector_avx512((uint64_t*)hashesSortedRef.hashes64.data(), hashesSortedRef.size(), (uint64_t*)hashesSortedQry.hashes64.data(), hashesSortedQry.size(), sketchSize, &i, &j);
-			//cout << "the common from avx512 is: " << common << endl;
+			common = u64_intersect_vector_avx512((uint64_t*)hashesSortedRef.hashes64, hashesSortedRef.size(), (uint64_t*)hashesSortedQry.hashes64, hashesSortedQry.size(), sketchSize, &i, &j);
 
 			denom = i + j - common;
 		}
 		else
 		{
-			//cerr << "implement the 32bit avx512 addbyxxm " << endl;
-			//exit(0);
-			common = u32_intersect_vector_avx512((uint32_t*)hashesSortedRef.hashes32.data(), hashesSortedRef.size(), (uint32_t*)hashesSortedQry.hashes32.data(), hashesSortedQry.size(), sketchSize, &i, &j);
+			common = u32_intersect_vector_avx512((uint32_t*)hashesSortedRef.hashes32, hashesSortedRef.size(), (uint32_t*)hashesSortedQry.hashes32, hashesSortedQry.size(), sketchSize, &i, &j);
 			denom = i + j - common;
 		}
 #else
 #ifdef __AVX2__
-		//	cerr << "the avx2 ===========================================" << endl;
-		// implement by avx2
 
 		if(hashesSortedRef.get64())
 		{
-			common = u64_intersect_vector_avx2((uint64_t*)hashesSortedRef.hashes64.data(), hashesSortedRef.size(), (uint64_t*)hashesSortedQry.hashes64.data(), hashesSortedQry.size(), sketchSize, &i, &j);
-			//add later
+			common = u64_intersect_vector_avx2((uint64_t*)hashesSortedRef.hashes64, hashesSortedRef.size(), (uint64_t*)hashesSortedQry.hashes64, hashesSortedQry.size(), sketchSize, &i, &j);
 			denom = i + j - common;
 		}
 		else
 		{
-			common = u32_intersect_vector_avx2((uint32_t*)hashesSortedRef.hashes32.data(), hashesSortedRef.size(), (uint32_t*)hashesSortedQry.hashes32.data(), hashesSortedQry.size(), sketchSize, &i, &j);
+			common = u32_intersect_vector_avx2((uint32_t*)hashesSortedRef.hashes32, hashesSortedRef.size(), (uint32_t*)hashesSortedQry.hashes32, hashesSortedQry.size(), sketchSize, &i, &j);
 			denom = i + j - common;
 		}
 #else
 #ifdef __SSE4_1__
-		// implement by sse
-		//	cerr << "the sse ===========================================" << endl;
 
 		if(hashesSortedRef.get64())
 		{
-			common = u64_intersection_vector_sse((uint64_t*)hashesSortedRef.hashes64.data(), hashesSortedRef.size(), (uint64_t*)hashesSortedQry.hashes64.data(), hashesSortedQry.size(), sketchSize, &i, &j);
-			//add later
+			common = u64_intersection_vector_sse((uint64_t*)hashesSortedRef.hashes64, hashesSortedRef.size(), (uint64_t*)hashesSortedQry.hashes64, hashesSortedQry.size(), sketchSize, &i, &j);
 			denom = i + j - common;
 		}
 		else
 		{
-			common = u32_intersection_vector_sse((uint32_t*)hashesSortedRef.hashes32.data(), hashesSortedRef.size(), (uint32_t*)hashesSortedQry.hashes32.data(), hashesSortedQry.size(), sketchSize, &i, &j);
+			common = u32_intersection_vector_sse((uint32_t*)hashesSortedRef.hashes32, hashesSortedRef.size(), (uint32_t*)hashesSortedQry.hashes32, hashesSortedQry.size(), sketchSize, &i, &j);
 			denom = i + j - common;
 		}
 #else
-		//implement without optimization	
-		//	cerr << "the naive ===========================================" << endl;
 
 		while ( denom < sketchSize && i < hashesSortedRef.size() && j < hashesSortedQry.size() )
 		{
@@ -1552,7 +1541,6 @@ namespace Sketch
 			}
 			else
 			{
-				//		cout << "res: " << (uint64_t)hashesSortedRef.at(i).hash64 << endl;
 				i++;
 				j++;
 				common++;
@@ -1560,14 +1548,12 @@ namespace Sketch
 
 			denom++;
 		}
-		//cout << "the common from native without SIMD is: " << common << endl;
 #endif
 #endif
 #endif
 
 		if ( denom < sketchSize )
 		{
-			// complete the union operation if possible
 
 			if ( i < hashesSortedRef.size() )
 			{
@@ -1588,6 +1574,60 @@ namespace Sketch
 		double jaccard = denom == 0 ? 1.0 : double(common) / denom;
 		return jaccard;
 	}
+    } // namespace
+
+    double MinHash::jaccard(MinHash* msh) {
+        if (msh == nullptr)
+            throw std::invalid_argument("MinHash::jaccard received null");
+        metadata().requireSameFamily(msh->metadata(), "MinHash::jaccard", true);
+        ensureHeapToListed();
+        msh->ensureHeapToListed();
+        const HashList& a = reference.hashesSorted;
+        const HashList& b = msh->reference.hashesSorted;
+        return minHashJaccardNative(
+            {a.hashes64.data(), a.hashes32.data(), a.size(), a.get64()},
+            {b.hashes64.data(), b.hashes32.data(), b.size(), b.get64()}, sketchSize);
+    }
+
+    PreparedMinHashPairs::PreparedMinHashPairs(const std::vector<MinHash*>& sketches) {
+        views_.reserve(sketches.size());
+        Rank::RankMetadata family;
+        for (MinHash* sketch : sketches) {
+            if (sketch == nullptr)
+                throw std::invalid_argument("PreparedMinHashPairs received null");
+            if (!sketch->isSealed())
+                throw std::invalid_argument("PreparedMinHashPairs requires finalized sketches");
+            const auto meta = sketch->metadata();
+            if (views_.empty()) {
+                family = meta;
+                sketch_size_ = sketch->getMaxSketchSize();
+                kmer_size_ = sketch->getKmerSize();
+            } else {
+                family.requireSameFamily(meta, "PreparedMinHashPairs");
+            }
+            const auto& values = sketch->getHashesSorted();
+            views_.push_back({values.data(), static_cast<int>(values.size())});
+        }
+    }
+
+    double PreparedMinHashPairs::jaccard(size_t left, size_t right) const {
+        const View& a = views_.at(left);
+        const View& b = views_.at(right);
+        return minHashJaccardNative({a.data, nullptr, a.size, true},
+                                   {b.data, nullptr, b.size, true}, sketch_size_);
+    }
+
+    double PreparedMinHashPairs::distance(size_t left, size_t right) const {
+        double distance;
+        double maxDistance = 1;
+        double jaccard_ = jaccard(left, right);
+        if (jaccard_ == 1.0) return 0;
+        distance = -log(2 * jaccard_ / (1. + jaccard_)) / kmer_size_;
+        if (distance > 1) distance = 1;
+        if (maxDistance >= 0 && distance > maxDistance) return 1.;
+        return distance;
+    }
+
 	double MinHash::containDistance(MinHash * msh)
 	{
 		double distance;

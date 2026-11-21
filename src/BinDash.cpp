@@ -237,7 +237,7 @@ void BinDash::packBits() {
         uint32_t leftshift = signidx % 64;
         for (uint32_t b = 0; b < bb; b++) {
             uint64_t bit = (sign >> b) & 1ULL;
-            usigs_[signidx / 64 * bb + b] |= (bit << leftshift);
+            usigs_[static_cast<size_t>(signidx / 64) * bb + b] |= (bit << leftshift);
         }
     }
 }
@@ -308,7 +308,8 @@ static uint64_t bd_count_same_packed(const uint64_t* a, const uint64_t* b,
     uint64_t same = 0;
     for (uint32_t g = 0; g < sketchsize64; ++g) {
         uint64_t eqmask = ~0ULL;
-        const uint32_t base = g * bbits;
+        // The raw-pointer API can address more than UINT32_MAX packed words.
+        const size_t base = static_cast<size_t>(g) * bbits;
         uint32_t bit = 0;
 
 #if defined(__AVX512F__)
@@ -355,6 +356,90 @@ static uint64_t bd_count_same_packed(const uint64_t* a, const uint64_t* b,
 uint64_t BinDash::countSameBits(const uint64_t* a, const uint64_t* b,
                                 uint32_t sk64, uint32_t bb) {
     return bd_count_same_packed(a, b, sk64, bb);
+}
+
+// The first eight packed planes encode the low eight bits of every bin.
+// Full b-bit equality implies equality of this prefix. Thus its popcount is
+// an upper bound even for deliberately colliding prefixes, not a heuristic.
+static uint64_t bd_same_low8(const uint64_t* a, const uint64_t* b) {
+#if defined(__AVX512F__)
+    const __m512i difference = _mm512_xor_si512(
+        _mm512_loadu_si512(static_cast<const void*>(a)),
+        _mm512_loadu_si512(static_cast<const void*>(b)));
+    alignas(64) uint64_t lanes[8];
+    _mm512_store_si512(static_cast<void*>(lanes), difference);
+    return ~(lanes[0] | lanes[1] | lanes[2] | lanes[3]
+           | lanes[4] | lanes[5] | lanes[6] | lanes[7]);
+#elif defined(__AVX2__)
+    const __m256i lower = _mm256_xor_si256(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a)),
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b)));
+    const __m256i upper = _mm256_xor_si256(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 4)),
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 4)));
+    alignas(32) uint64_t lanes[4];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), _mm256_or_si256(lower, upper));
+    return ~(lanes[0] | lanes[1] | lanes[2] | lanes[3]);
+#else
+    uint64_t different = 0;
+    for (unsigned bit = 0; bit < 8; ++bit) different |= a[bit] ^ b[bit];
+    return ~different;
+#endif
+}
+
+bool BinDash::countSameBitsAtLeast(const uint64_t* a, const uint64_t* b,
+                                  uint32_t sk64, uint32_t bb,
+                                  uint64_t minimum, uint64_t& same,
+                                  MatchCountMode mode) {
+    same = 0;
+    if (bb < 1 || bb > 64)
+        throw std::invalid_argument("BinDash matching bit width must be in [1, 64]");
+    if (mode != MatchCountMode::Full && mode != MatchCountMode::BlockBound &&
+        mode != MatchCountMode::Prefix8)
+        throw std::invalid_argument("Unknown BinDash packed match-count mode");
+    const uint64_t bins = static_cast<uint64_t>(sk64) * 64;
+    if (minimum > bins) return false;
+    if (sk64 == 0) return true; // minimum is necessarily zero here.
+    if (!a || !b) throw std::invalid_argument("Null BinDash packed signature");
+
+    if (mode == MatchCountMode::Full || minimum == 0) {
+        const uint64_t count = bd_count_same_packed(a, b, sk64, bb);
+        if (count < minimum) return false;
+        same = count;
+        return true;
+    }
+
+    constexpr uint32_t GROUPS_PER_BLOCK = 8;
+    if (mode == MatchCountMode::Prefix8 && bb > 8) {
+        uint64_t upper = 0;
+        for (uint32_t group = 0; group < sk64; ++group) {
+            const size_t offset = static_cast<size_t>(group) * bb;
+            upper += static_cast<uint64_t>(__builtin_popcountll(bd_same_low8(a + offset, b + offset)));
+            const uint64_t processed = static_cast<uint64_t>(group) + 1;
+            if (processed % GROUPS_PER_BLOCK == 0 || processed == sk64) {
+                const uint64_t unread = (static_cast<uint64_t>(sk64) - processed) * 64;
+                if (upper + unread < minimum) return false;
+            }
+        }
+        // Prefix survivors include collisions. Obtain their exact full count
+        // from the unchanged native kernel before deciding or reporting same.
+        const uint64_t count = bd_count_same_packed(a, b, sk64, bb);
+        if (count < minimum) return false;
+        same = count;
+        return true;
+    }
+
+    uint64_t count = 0;
+    for (uint32_t group = 0; group < sk64;) {
+        const uint32_t block = std::min(GROUPS_PER_BLOCK, sk64 - group);
+        const size_t offset = static_cast<size_t>(group) * bb;
+        count += bd_count_same_packed(a + offset, b + offset, block, bb);
+        group += block;
+        const uint64_t unread = (static_cast<uint64_t>(sk64) - group) * 64;
+        if (count + unread < minimum) return false;
+    }
+    same = count;
+    return true;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

@@ -21,6 +21,7 @@
 
 #include "Sketch.h"
 #include "KssdBuild.h"
+#include "Kssd.h"
 #include "KssdIndex.h"
 #include "io/KssdFastx.h"
 #include "BinDash.h"
@@ -31,6 +32,9 @@
 #include "fracminhash.h"
 #include "probmh.h"
 #include "ProbMinHashBuild.h"
+#include "PairwiseTraversal.h"
+#include "PreparedFracMinHashPairs.h"
+#include "MinHash.h"
 #include "SetSketch.h"
 #include "InvertedIndex.h"
 #include "SortedInvertedIndex.h"
@@ -742,6 +746,61 @@ static void list_allpairs(const Args& a,
 
     std::fclose(fp);
     std::cerr << "dist time:   " << get_sec() - t1 << " s\n";
+    std::cerr << "output: " << a.output << "\n";
+}
+
+// Prepared homogeneous all-pairs batches share one exact blocked traversal.
+// Preparation validates each sample once. The native estimator still handles
+// every pair that reaches it, with the original left/right orientation.
+template<class T, class BuildFn, class PrepareFn>
+static void list_allpairs_prepared(const Args& a,
+                                  const std::vector<std::string>& files,
+                                  BuildFn build, PrepareFn prepare,
+                                  size_t bytes_per_sketch) {
+    const size_t n = files.size();
+    const int workers = std::max(1, std::min(a.threads, static_cast<int>(n)));
+    std::vector<std::unique_ptr<T>> sketches(n);
+    std::vector<T*> pointers(n);
+    const double t0 = get_sec();
+    #pragma omp parallel for num_threads(workers) schedule(dynamic)
+    for (size_t i=0;i<n;++i) {
+        sketches[i].reset(build(files[i],a));
+        pointers[i] = sketches[i].get();
+    }
+    const double t1 = get_sec();
+    std::cerr << "sketch time: " << t1-t0 << " s\n";
+    auto distance = prepare(pointers);
+    std::vector<T*>().swap(pointers);
+    const size_t tile = Sketch::detail::pairwiseTileSize(bytes_per_sketch,n,workers);
+    FILE* fp = std::fopen(a.output.c_str(), "w");
+    if (!fp) err(errno,"cannot open output: %s",a.output.c_str());
+    std::setvbuf(fp,nullptr,_IOFBF,1<<22);
+    constexpr size_t FLUSH_BYTES = 1u<<20;
+    #pragma omp parallel num_threads(workers)
+    {
+        std::string buffer;
+        buffer.reserve(FLUSH_BYTES);
+        auto flush = [&]() {
+            #pragma omp critical(rabbitsketch_allpairs_output)
+            { std::fwrite(buffer.data(),1,buffer.size(),fp); }
+            buffer.clear();
+        };
+        Sketch::detail::forEachUpperTrianglePair(n,tile,[&](size_t i,size_t j) {
+            const double d = distance(i,j);
+            if (!(d < a.maxDist)) return;
+            char value[64];
+            const int length = std::snprintf(value,sizeof(value),"%.6f\n",d);
+            const size_t row_bytes=files[i].size()+files[j].size()+2+static_cast<size_t>(length);
+            if (!buffer.empty() && buffer.size()+row_bytes>FLUSH_BYTES) flush();
+            buffer.append(files[i]).push_back('\t');
+            buffer.append(files[j]).push_back('\t');
+            buffer.append(value,static_cast<size_t>(length));
+            if (buffer.size()>=FLUSH_BYTES) flush();
+        });
+        if (!buffer.empty()) flush();
+    }
+    std::fclose(fp);
+    std::cerr << "dist time: " << get_sec()-t1 << " s\n";
     std::cerr << "output: " << a.output << "\n";
 }
 
@@ -2517,15 +2576,22 @@ int run_cli(const Args& a) {
     const int kmer = a.kmerSize;
     switch (a.algo) {
     case Algo::MINHASH:
-        list_allpairs<Sketch::MinHash>(a, files, build_minhash,
-            [](Sketch::MinHash* x, Sketch::MinHash* y) { return x->distance(y); });
+        list_allpairs_prepared<Sketch::MinHash>(a, files, build_minhash,
+            [](const std::vector<Sketch::MinHash*>& sketches) {
+                return [batch=Sketch::PreparedMinHashPairs(sketches)](size_t i,size_t j) {
+                    return batch.distance(i,j);
+                };
+            }, static_cast<size_t>(a.minhashSize)*sizeof(uint64_t));
         break;
 
     case Algo::HLL:
-        list_allpairs<Sketch::HyperLogLog>(a, files, build_hll,
-            [kmer](Sketch::HyperLogLog* x, Sketch::HyperLogLog* y) {
-                return mash_distance(x->jaccard_index(*y), kmer);
-            });
+        list_allpairs_prepared<Sketch::HyperLogLog>(a, files, build_hll,
+            [kmer](const std::vector<Sketch::HyperLogLog*>& sketches) {
+                const std::vector<const Sketch::HyperLogLog*> inputs(sketches.begin(),sketches.end());
+                return [batch=Sketch::HyperLogLog::preparePairwiseBatch(inputs),kmer](size_t i,size_t j) {
+                    return mash_distance(batch.jaccard(i,j),kmer);
+                };
+            },size_t(1)<<a.hllBits);
         break;
 
     case Algo::KSSD:
@@ -2547,21 +2613,23 @@ int run_cli(const Args& a) {
         break;
 
     case Algo::FASTKMV:
-        list_allpairs<Sketch::FastKMV>(a, files, build_fastkmv,
-            [cutoff = a.maxDist](Sketch::FastKMV* x, Sketch::FastKMV* y) {
-                // The CLI historically reports distance 1 for zero overlap.
-                // Broad cutoffs must keep those rows, including -d inf.
-                if (cutoff >= 1.0)
-                    return mash_distance(x->jaccard(*y), x->getKmerSize());
-                return x->distance(*y, cutoff);
-            });
+        list_allpairs_prepared<Sketch::FastKMV>(a, files, build_fastkmv,
+            [cutoff=a.maxDist,kmer](const std::vector<Sketch::FastKMV*>& sketches) {
+                return [batch=Sketch::PreparedFastKMVPairs(sketches,cutoff>=1.0
+                            ? std::numeric_limits<double>::infinity():cutoff),cutoff,kmer](size_t i,size_t j) {
+                    if (cutoff>=1.0) return mash_distance(batch.jaccard(i,j),kmer);
+                    return batch.distance(i,j);
+                };
+            },static_cast<size_t>(a.fkmvK)*sizeof(uint64_t));
         break;
 
     case Algo::FRACMINHASH:
-        list_allpairs<Sketch::FracMinHash>(a, files, build_fracminhash,
-            [](Sketch::FracMinHash* x, Sketch::FracMinHash* y) {
-                return x->distance(*y);
-            });
+        list_allpairs_prepared<Sketch::FracMinHash>(a, files, build_fracminhash,
+            [](const std::vector<Sketch::FracMinHash*>& sketches) {
+                return [batch=Sketch::PreparedFracMinHashPairs(sketches)](size_t i,size_t j) {
+                    return batch.distance(i,j);
+                };
+            },size_t(32)<<10);
         break;
 
     default: return 1;

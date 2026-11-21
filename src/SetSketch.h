@@ -60,6 +60,27 @@ public:
   /// empty and censored ranks; it is not the dense SetSketch rank-order model.
   double jaccard_index(const SetSketch& other) const;
 
+  /**
+   * Prepared comparisons of an immutable, homogeneous collection.
+   * Preparation checks compatibility once and stores marginal estimates
+   * without changing the source sketches or their lazy caches. All input
+   * sketches must remain alive and unchanged for the batch's lifetime.
+   * Concurrent const batch queries are safe under that lifetime contract.
+   * Ordered pairs retain the original conditional joint MLE arithmetic.
+   */
+  class PairwiseBatch {
+  public:
+    size_t size() const noexcept { return sketches_.size(); }
+    double jaccard(size_t left, size_t right) const;
+  private:
+    friend class SetSketch;
+    PairwiseBatch() = default;
+    std::vector<const SetSketch*> sketches_;
+    std::vector<double> cardinalities_;
+  };
+  static PairwiseBatch preparePairwiseBatch(
+      const std::vector<const SetSketch*>& sketches);
+
   /// Joint MLE estimator. Identical to `jaccard_index()` — kept for explicit
   /// callers that want to make the estimator choice unambiguous.
   double jaccard_index_mle(const SetSketch& other) const;
@@ -173,6 +194,7 @@ private:
   void recompute_min();
   double union_size(const SetSketch& other) const;
   void ensure_cardinality() const;
+  double calculate_cardinality() const;
 
   std::vector<uint8_t> core_;
   std::vector<uint64_t> witnesses_;  // maximum full hash in each partition

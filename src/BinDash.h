@@ -128,13 +128,35 @@ public:
     static uint64_t countSameBits(const uint64_t* a, const uint64_t* b,
                                   uint32_t sketchsize64, uint32_t bbits);
 
+    enum class MatchCountMode {
+        Full,       // Existing full packed comparison, followed by threshold.
+        BlockBound, // Exact blocks plus an upper bound on unread bins.
+        Prefix8     // Eight-bit equality upper bound before full comparison.
+    };
+
+    /** Threshold-aware exact comparison of the same packed representation.
+     * Returns true exactly when countSameBits(a,b,...) >= minimum. On true,
+     * same is the exact full count; on false, same is zero and must not be
+     * interpreted as an estimate. Partial comparisons only reject using
+     * rigorous upper bounds; accepted pairs always use all retained bits.
+     * No heap allocation or per-sketch auxiliary state is required.
+     * The default preserves the existing full-count route. Prefix8 falls
+     * back to BlockBound when bbits <= 8. Valid bbits are 1..64. Empty packed
+     * arrays (sketchsize64==0) may use null pointers. An impossible minimum
+     * is rejected without accessing either array.
+     */
+    static bool countSameBitsAtLeast(const uint64_t* a, const uint64_t* b,
+                                    uint32_t sketchsize64, uint32_t bbits,
+                                    uint64_t minimum, uint64_t& same,
+                                    MatchCountMode mode = MatchCountMode::Full);
+
     /**
      * Extract the truncated bbits-bit value for a single bin (inverse of packBits).
      * Must be called after finalize().
      */
     uint64_t getBinValue(uint32_t bin) const {
         const uint32_t bb   = bbits_;
-        const uint32_t word = bin / 64;
+        const size_t word = static_cast<size_t>(bin) / 64;
         const uint32_t bit  = bin % 64;
         uint64_t val = 0;
         for (uint32_t b = 0; b < bb; b++)

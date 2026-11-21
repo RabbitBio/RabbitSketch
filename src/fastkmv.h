@@ -15,6 +15,7 @@
 #ifndef _FASTKMV_H_
 #define _FASTKMV_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -144,6 +145,30 @@ private:
     uint64_t threshold_;
     mutable bool     sorted_;
     bool             sealed_;
+};
+
+/**
+ * Zero-copy, same-configuration batch of finalized FastKMV sketches.
+ * Preparation validates every member once. Sources must remain alive and
+ * unchanged (including moves/assignment) until this batch is discarded.
+ * Const queries are thread-safe. Indices preserve the supplied left/right order.
+ * jaccard() uses the pruning threshold derived from max_distance; use the
+ * default +infinity to obtain the unfiltered native estimate.
+ */
+class PreparedFastKMVPairs {
+public:
+    explicit PreparedFastKMVPairs(
+        const std::vector<FastKMV*>& sketches,
+        double max_distance = std::numeric_limits<double>::infinity());
+    size_t size() const noexcept { return views_.size(); }
+    double jaccard(size_t left, size_t right) const;
+    double distance(size_t left, size_t right) const;
+private:
+    struct View { const uint64_t* data; uint32_t size; };
+    std::vector<View> views_;
+    uint32_t k_ = 0;
+    int kmer_size_ = 0;
+    double min_jaccard_ = 0.0;
 };
 
 } // namespace Sketch

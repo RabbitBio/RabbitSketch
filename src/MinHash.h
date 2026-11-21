@@ -6,6 +6,8 @@
 #ifndef __MINHASH_H__
 #define __MINHASH_H__
 
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 #include <queue>
 #include <algorithm>
@@ -140,6 +142,27 @@ inline void MinHashHeap::toCounts(std::vector<uint32_t> & counts) const {hashes.
 
 
 namespace Sketch{
+
+class MinHash;
+/**
+ * Zero-copy, same-configuration batch of finalized legacy MinHash sketches.
+ * Sources must remain alive and unchanged (including load/move operations).
+ * Preparation validates metadata and finalization once; const queries are
+ * thread-safe. The left sketch still supplies the native bottom-K capacity.
+ * No pruning is introduced; empty/empty Jaccard is 1 and distance is capped at 1.
+ */
+class PreparedMinHashPairs {
+public:
+    explicit PreparedMinHashPairs(const std::vector<MinHash*>& sketches);
+    size_t size() const noexcept { return views_.size(); }
+    double jaccard(size_t left, size_t right) const;
+    double distance(size_t left, size_t right) const;
+private:
+    struct View { const uint64_t* data; int size; };
+    std::vector<View> views_;
+    uint64_t sketch_size_ = 0;
+    int kmer_size_ = 0;
+};
 
 void reverseComplement(const char * src, char * dest, int length);
 

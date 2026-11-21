@@ -1028,6 +1028,27 @@ namespace Sketch{
       double distance(const HyperLogLog &h2) const {return 1.0 - jaccard_index(h2);}
       //double jaccard_index(HyperLogLog &h2); 
       double jaccard_index(const HyperLogLog &h2) const;
+      /**
+       * Prepared comparisons of an immutable, homogeneous collection.
+       * Preparation checks compatibility once and stores marginal estimates
+       * without changing the source sketches or their lazy caches. All input
+       * sketches must remain alive and unchanged for the batch's lifetime.
+       * Concurrent const batch queries are safe under that lifetime contract.
+       * Unlike jaccard_index(), a batch requires identical precision; it does
+       * not project sketches. Ordered pairs retain the original MLE arithmetic.
+       */
+      class PairwiseBatch {
+        public:
+          size_t size() const noexcept { return sketches_.size(); }
+          double jaccard(size_t left, size_t right) const;
+        private:
+          friend class HyperLogLog;
+          PairwiseBatch() = default;
+          std::vector<const HyperLogLog*> sketches_;
+          std::vector<double> cardinalities_;
+      };
+      static PairwiseBatch preparePairwiseBatch(
+          const std::vector<const HyperLogLog*>& sketches);
       /// Cardinality estimate (k-mer count). Used for size-based pre-filtering.
       double cardinality() const { return creport(); }
       /// Raw register array. Used by external LSH banding.
@@ -1135,6 +1156,12 @@ namespace Sketch{
         double ertl_ml_estimate(const T& c, unsigned p, unsigned q, double relerr=1e-2) const; 
       template<typename HllType>
         std::array<double, 3> ertl_joint(const HllType &h1, const HllType &h2) const; 
+      std::array<double, 3> ertl_joint_from_counts(
+          const std::array<uint32_t, 64>& cu,
+          const std::array<uint32_t, 64>& cg1,
+          const std::array<uint32_t, 64>& cg2,
+          const std::array<uint32_t, 64>& ceq,
+          double cAX, double cBX) const;
 
 
 
