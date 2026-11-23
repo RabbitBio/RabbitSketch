@@ -3,6 +3,7 @@
 
 #include "api/SketchBuilder.h"
 #include "NumaMemory.h"
+#include <functional>
 
 namespace Sketch { namespace API {
 
@@ -26,6 +27,8 @@ public:
     explicit SketchIndex(std::vector<BuiltSketch> sketches, int num_threads = 1,
                          NumaIndexOptions numa = {});
     size_t size() const noexcept;
+    /** Common k-mer length of the indexed collection; zero for an empty index. */
+    int kmerSize() const noexcept;
     size_t keyCount() const noexcept;
     size_t postingCount() const noexcept;
     size_t numaReplicaCount() const noexcept;
@@ -35,6 +38,13 @@ public:
     std::vector<IndexCandidate> candidates(uint32_t sample) const;
     std::vector<IndexMatch> search(uint32_t sample, double min_similarity = 0.0) const;
     std::vector<IndexMatch> pairs(double min_similarity = 0.0, int num_threads = 1) const;
+    /** Verify each touched unordered candidate once and consume matching pairs
+     * immediately. The callback may run concurrently on different workers and
+     * must not retain the reference. No result collection is retained. Returns
+     * the number of candidates verified (before min_similarity filtering).
+     * Callback/query exceptions are rethrown after the worker team joins. */
+    uint64_t visitPairs(const std::function<void(const IndexMatch&)>& visitor,
+                       double min_similarity = 0.0, int num_threads = 1) const;
 private:
     struct Impl;
     std::shared_ptr<const Impl> impl_;

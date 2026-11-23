@@ -122,6 +122,54 @@ if (!result.estimate_available)
 Low-level algorithm classes remain available for applications that need direct
 updates, projections, merges, or native query methods.
 
+## Native batch comparison
+
+C++ and Python use `compare_index(sketches, path, max_distance, num_threads)`
+to build an inverted index and stream matching pairs to TSV. The common k-mer
+length is inferred from the sketches. Construction and comparison run in native
+code; Python releases the GIL during both operations.
+
+```python
+import rabbitsketch as rs
+
+config = rs.SketchConfig()
+config.algorithm = rs.Algorithm.FastKMV
+config.sampling = rs.SamplingMode.BottomK
+config.kmer_size = 21
+config.resolution = 1024
+built = rs.build_fastx_files(["a.fa.gz", "b.fa.gz"], [config], num_threads=4)
+sketches = [item.sketch for item in built]
+summary = rs.compare_index(sketches, "matches.tsv", max_distance=0.05, num_threads=4)
+print(summary.rows, summary.compared_pairs)
+```
+
+```cpp
+#include "api/SketchBatch.h"
+
+namespace api = Sketch::API;
+api::SketchConfig config;
+config.algorithm = api::Algorithm::FastKMV;
+config.sampling = api::SamplingMode::BottomK;
+config.kmer_size = 21;
+config.resolution = 1024;
+auto built = api::buildFastxFilesParallel({"a.fa.gz", "b.fa.gz"}, {config}, 4);
+std::vector<api::BuiltSketch> sketches;
+for (const auto& item : built) sketches.push_back(item.sketch);
+auto summary = api::compare_index(sketches, "matches.tsv", 0.05, 4);
+```
+
+Python also accepts a homogeneous list of finalized native `FastKMV`,
+`HyperLogLog`, `SetSketch`, `BinDash`, `ProbMinHash`, or `Kssd` objects. Each
+collection must use compatible parameters. HLL and SetSketch require witnesses
+for indexing, and their candidate generation can omit matching pairs.
+
+The TSV contains `left`, `right`, `similarity`, and `distance`; indices refer to
+the input order. Only Mash distances strictly below `max_distance` are written.
+Output rows may arrive in any order, and the streaming call retains no global
+list of matches. Omitting `path` returns native `BatchMatches` instead. Existing
+Python `compare_indexed` / `compare_indexed_to_tsv` and C++ `compareIndexed` /
+`compareIndexedToTsv` calls remain supported for a prebuilt index.
+
 Native C++/Python sketches and `BuiltSketch` expose `cardinality()` for
 FastKMV, FracMinHash, HyperLogLog, SetSketch, KSSD and BinDash.
 BinDash returns infinity when its occupancy estimator saturates.

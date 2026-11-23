@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <iomanip>
 #include <iterator>
 #include <limits>
@@ -764,6 +765,57 @@ std::vector<BuildResult> buildFastxFiles(
             std::make_move_iterator(built.end()));
     }
     return result;
+}
+
+std::vector<BuildResult> buildFastxFilesParallel(
+    const std::vector<std::string>& paths,
+    const std::vector<SketchConfig>& configs,
+    int num_threads) {
+    if (num_threads <= 0)
+        throw std::invalid_argument("FASTX build thread count must be positive");
+    if (num_threads == 1 || paths.size() <= 1 || configs.empty() ||
+        std::find(paths.begin(), paths.end(), "-") != paths.end() ||
+        std::any_of(configs.begin(), configs.end(), [](const SketchConfig& config) {
+            return config.aggregation == AggregationMode::OneSketchPerCollection;
+        }))
+        return buildFastxFiles(paths, configs);
+#ifndef _OPENMP
+    return buildFastxFiles(paths, configs);
+#else
+    for (const SketchConfig& config : configs) config.validate();
+
+    const int workers = static_cast<int>(std::min(
+        paths.size(), static_cast<size_t>(num_threads)));
+    std::vector<std::vector<BuildResult>> per_file(paths.size());
+    std::vector<std::exception_ptr> errors(paths.size());
+    #pragma omp parallel for num_threads(workers) schedule(dynamic)
+    for (size_t index = 0; index < paths.size(); ++index) {
+        try {
+            per_file[index] = buildFastx(paths[index], configs);
+        } catch (...) {
+            // Never let an exception cross the OpenMP region. Separate slots
+            // also preserve the serial API's first-failing-file selection.
+            errors[index] = std::current_exception();
+        }
+    }
+    for (const auto& error : errors)
+        if (error) std::rethrow_exception(error);
+
+    std::vector<BuildResult> result;
+    size_t count = 0;
+    for (const auto& built : per_file) {
+        if (built.size() > result.max_size() - count)
+            throw std::length_error("FASTX build result count exceeds vector capacity");
+        count += built.size();
+    }
+    result.reserve(count);
+    for (auto& built : per_file) {
+        result.insert(result.end(), std::make_move_iterator(built.begin()),
+                      std::make_move_iterator(built.end()));
+        std::vector<BuildResult>().swap(built);
+    }
+    return result;
+#endif
 }
 
 } // namespace API

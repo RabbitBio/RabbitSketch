@@ -5,6 +5,7 @@
 #include <pybind11/stl.h>
 #include <limits>
 #include "api/SketchBuilder.h"
+#include "api/SketchBatch.h"
 #include "api/SketchOperations.h"
 #include "api/SketchConfig.h"
 #include "api/RuntimeInfo.h"
@@ -29,6 +30,54 @@ Sketch::API::SketchIndex pythonIndexDict(const std::vector<const T*>& sketches,
     snapshots.push_back(Sketch::API::toBuiltSketch(*sketch));
   }
   return Sketch::API::indexDict(snapshots, num_threads);
+}
+
+
+// Snapshot native sketches once at the binding boundary; all index construction,
+// pair queries and output remain in C++ with the GIL released.
+template<class T>
+std::vector<Sketch::API::BuiltSketch> pythonComparisonSketches(
+    const std::vector<const T*>& sketches) {
+  std::vector<Sketch::API::BuiltSketch> snapshots;
+  snapshots.reserve(sketches.size());
+  for (const T* sketch : sketches) {
+    if (!sketch) throw std::invalid_argument("compare_index sketch must not be None");
+    snapshots.push_back(Sketch::API::toBuiltSketch(*sketch));
+  }
+  return snapshots;
+}
+
+template<class T>
+void bindNativeCompareIndex(py::module_& m) {
+  m.def("compare_index", [](const std::vector<const T*>& sketches,
+                             double max_distance, int num_threads,
+                             bool numa_replicate, size_t max_replica_bytes) {
+          Sketch::NumaIndexOptions options;
+          options.replicate = numa_replicate;
+          options.max_replica_bytes = max_replica_bytes;
+          auto snapshots = pythonComparisonSketches(sketches);
+          py::gil_scoped_release release;
+          return Sketch::API::compare_index(snapshots,
+                                             max_distance, num_threads, options);
+        }, py::arg("sketches").noconvert(), py::arg("max_distance") = 0.05,
+        py::arg("num_threads") = 1, py::kw_only(),
+        py::arg("numa_replicate") = false,
+        py::arg("max_replica_bytes") = size_t(64) << 30);
+  m.def("compare_index", [](const std::vector<const T*>& sketches,
+                             const std::string& path, double max_distance,
+                             int num_threads, bool numa_replicate,
+                             size_t max_replica_bytes) {
+          Sketch::NumaIndexOptions options;
+          options.replicate = numa_replicate;
+          options.max_replica_bytes = max_replica_bytes;
+          auto snapshots = pythonComparisonSketches(sketches);
+          py::gil_scoped_release release;
+          return Sketch::API::compare_index(snapshots, path,
+                                             max_distance, num_threads, options);
+        }, py::arg("sketches").noconvert(), py::arg("path"),
+        py::arg("max_distance") = 0.05, py::arg("num_threads") = 1,
+        py::kw_only(), py::arg("numa_replicate") = false,
+        py::arg("max_replica_bytes") = size_t(64) << 30);
 }
 
 
@@ -461,11 +510,13 @@ PYBIND11_MODULE(rabbitsketch, m) {
   py::class_<Sketch::HyperLogLog>(m, "HyperLogLog")
     .def(py::init<int, int>(), py::arg("precision") = 10,
          py::arg("kmer_size") = 32)
-    .def(py::init([](int precision, int kmer_size, uint64_t seed) {
+    .def(py::init([](int precision, int kmer_size, uint64_t seed,
+                     bool track_witnesses) {
              return Sketch::HyperLogLog(
-                 precision, kmer_size, seed, true);
+                 precision, kmer_size, seed, track_witnesses);
          }),
-         py::arg("precision"), py::arg("kmer_size"), py::arg("seed"))
+         py::arg("precision"), py::arg("kmer_size"), py::arg("seed"),
+         py::arg("track_witnesses") = true)
     .def("jaccard", &Sketch::HyperLogLog::jaccard_index,
          py::call_guard<py::gil_scoped_release>())
     .def("update", &Sketch::HyperLogLog::update,
@@ -539,7 +590,8 @@ PYBIND11_MODULE(rabbitsketch, m) {
          py::call_guard<py::gil_scoped_release>())
     .def("jaccard", &Sketch::BinDash::jaccard,
          py::call_guard<py::gil_scoped_release>())
-    .def("distance", &Sketch::BinDash::distance)
+    .def("distance", &Sketch::BinDash::distance,
+         py::call_guard<py::gil_scoped_release>())
     .def("merge", &Sketch::BinDash::merge, py::arg("other"),
          py::call_guard<py::gil_scoped_release>())
     .def("project", &Sketch::BinDash::project, py::arg("target_bins"),
@@ -636,7 +688,8 @@ PYBIND11_MODULE(rabbitsketch, m) {
          py::call_guard<py::gil_scoped_release>())
     .def("weighted_jaccard", &Sketch::ProbMinHash4::jaccard_weighted,
          py::call_guard<py::gil_scoped_release>())
-    .def("distance", &Sketch::ProbMinHash4::distance)
+    .def("distance", &Sketch::ProbMinHash4::distance,
+         py::call_guard<py::gil_scoped_release>())
     .def("containment", &Sketch::ProbMinHash4::containment)
     .def("ani", &Sketch::ProbMinHash4::ani)
     .def("merge", &Sketch::ProbMinHash4::merge,
@@ -670,13 +723,13 @@ PYBIND11_MODULE(rabbitsketch, m) {
 
   py::class_<Sketch::SetSketch>(m, "SetSketch")
     .def(py::init([](int precision, double base, double a,
-                     int kmer_size, uint64_t seed) {
+                     int kmer_size, uint64_t seed, bool track_witnesses) {
       return std::unique_ptr<Sketch::SetSketch>(new Sketch::SetSketch(
-          precision, base, a, kmer_size, true, seed));
+          precision, base, a, kmer_size, track_witnesses, seed));
     }),
          py::arg("precision") = 14, py::arg("base") = 2.0,
          py::arg("a") = 5.0, py::arg("kmer_size") = 32,
-         py::arg("seed") = 42)
+         py::arg("seed") = 42, py::arg("track_witnesses") = true)
     .def("update", [](Sketch::SetSketch& sketch, const std::string& sequence) {
       std::string mutable_sequence = sequence;
       sketch.update(mutable_sequence.data(), mutable_sequence.size());
@@ -694,7 +747,8 @@ PYBIND11_MODULE(rabbitsketch, m) {
          py::call_guard<py::gil_scoped_release>())
     .def("jaccard", &Sketch::SetSketch::jaccard_index,
          py::call_guard<py::gil_scoped_release>())
-    .def("distance", &Sketch::SetSketch::distance)
+    .def("distance", &Sketch::SetSketch::distance,
+         py::call_guard<py::gil_scoped_release>())
     .def("cardinality", &Sketch::SetSketch::cardinality)
     .def("containment", &Sketch::SetSketch::containment)
     .def("metadata", &Sketch::SetSketch::metadata)
@@ -937,6 +991,8 @@ PYBIND11_MODULE(rabbitsketch, m) {
     .def("__len__", &Sketch::API::SketchIndex::size)
     .def_property_readonly("key_count", &Sketch::API::SketchIndex::keyCount)
     .def_property_readonly("posting_count", &Sketch::API::SketchIndex::postingCount)
+    .def_property_readonly("numa_replica_count", &Sketch::API::SketchIndex::numaReplicaCount)
+    .def_property_readonly("numa_replica_bytes", &Sketch::API::SketchIndex::numaReplicaBytes)
     .def_property_readonly("approximate_candidates", &Sketch::API::SketchIndex::approximateCandidates)
     .def("postings", &Sketch::API::SketchIndex::postings,
          py::arg("value"), py::arg("position") = 0,
@@ -949,8 +1005,15 @@ PYBIND11_MODULE(rabbitsketch, m) {
     .def("pairs", &Sketch::API::SketchIndex::pairs,
          py::arg("min_similarity") = 0.0, py::arg("num_threads") = 1,
          py::call_guard<py::gil_scoped_release>());
-  m.def("index_dict", &Sketch::API::BuiltSketch::indexDict,
-        py::arg("sketches"), py::arg("num_threads") = 1,
+  m.def("index_dict", [](const std::vector<Sketch::API::BuiltSketch>& sketches,
+                          int num_threads, bool numa_replicate, size_t max_replica_bytes) {
+          Sketch::NumaIndexOptions options;
+          options.replicate = numa_replicate;
+          options.max_replica_bytes = max_replica_bytes;
+          return Sketch::API::indexDict(sketches, num_threads, options);
+        }, py::arg("sketches"), py::arg("num_threads") = 1,
+        py::kw_only(), py::arg("numa_replicate") = false,
+        py::arg("max_replica_bytes") = size_t(64) << 30,
         py::call_guard<py::gil_scoped_release>());
   m.def("index_dict", &pythonIndexDict<Sketch::FastKMV>,
         py::arg("sketches"), py::arg("num_threads") = 1,
@@ -982,6 +1045,98 @@ PYBIND11_MODULE(rabbitsketch, m) {
     .def_readonly("source", &Sketch::API::BuildResult::source)
     .def_readonly("record_name", &Sketch::API::BuildResult::record_name);
 
+  py::class_<Sketch::API::BatchMatch>(m, "BatchMatch")
+    .def_readonly("left", &Sketch::API::BatchMatch::left)
+    .def_readonly("right", &Sketch::API::BatchMatch::right)
+    .def_readonly("similarity", &Sketch::API::BatchMatch::similarity)
+    .def_readonly("distance", &Sketch::API::BatchMatch::distance);
+
+  py::class_<Sketch::API::BatchComparisonSummary>(m, "BatchComparisonSummary")
+    .def_readonly("rows", &Sketch::API::BatchComparisonSummary::rows)
+    .def_readonly("compared_pairs", &Sketch::API::BatchComparisonSummary::compared_pairs);
+
+  // Keep the collection native: indexing boxes one requested row, while the
+  // pair loop and optional TSV output do not allocate a Python object per pair.
+  py::class_<Sketch::API::BatchMatches>(m, "BatchMatches")
+    .def("__len__", &Sketch::API::BatchMatches::size)
+    .def("__getitem__", [](const Sketch::API::BatchMatches& matches,
+                            py::ssize_t index) -> const Sketch::API::BatchMatch& {
+      if (index < 0) {
+        // Avoid negating the most-negative signed integer.
+        const size_t from_end = static_cast<size_t>(-(index + 1)) + 1;
+        if (from_end > matches.size()) throw py::index_error("batch match index out of range");
+        return matches.at(matches.size() - from_end);
+      }
+      return matches.at(static_cast<size_t>(index));
+    }, py::return_value_policy::reference_internal)
+    .def("write_tsv", &Sketch::API::BatchMatches::writeTsv,
+         py::arg("path"), py::call_guard<py::gil_scoped_release>());
+
+  m.def("compare_allpairs", &Sketch::API::compareAllPairs,
+        py::arg("sketches"), py::arg("max_distance") = 0.05,
+        py::arg("num_threads") = 1,
+        py::call_guard<py::gil_scoped_release>());
+  // Canonical C++/Python name: existing index or an existing sketch collection,
+  // optionally with a path for bounded-memory streaming output.
+  m.def("compare_index",
+        py::overload_cast<const Sketch::API::SketchIndex&, double, int, int>(
+            &Sketch::API::compare_index),
+        py::arg("index"), py::arg("max_distance") = 0.05,
+        py::arg("kmer_size") = 21, py::arg("num_threads") = 1,
+        py::call_guard<py::gil_scoped_release>());
+  m.def("compare_index",
+        py::overload_cast<const Sketch::API::SketchIndex&, const std::string&,
+                          double, int, int>(&Sketch::API::compare_index),
+        py::arg("index"), py::arg("path"), py::arg("max_distance") = 0.05,
+        py::arg("kmer_size") = 21, py::arg("num_threads") = 1,
+        py::call_guard<py::gil_scoped_release>());
+  m.def("compare_index", [](const std::vector<Sketch::API::BuiltSketch>& sketches,
+                             double max_distance, int num_threads,
+                             bool numa_replicate, size_t max_replica_bytes) {
+          Sketch::NumaIndexOptions options;
+          options.replicate = numa_replicate;
+          options.max_replica_bytes = max_replica_bytes;
+          return Sketch::API::compare_index(sketches, max_distance, num_threads, options);
+        }, py::arg("sketches"), py::arg("max_distance") = 0.05,
+        py::arg("num_threads") = 1, py::kw_only(),
+        py::arg("numa_replicate") = false,
+        py::arg("max_replica_bytes") = size_t(64) << 30,
+        py::call_guard<py::gil_scoped_release>());
+  m.def("compare_index", [](const std::vector<Sketch::API::BuiltSketch>& sketches,
+                             const std::string& path, double max_distance,
+                             int num_threads, bool numa_replicate,
+                             size_t max_replica_bytes) {
+          Sketch::NumaIndexOptions options;
+          options.replicate = numa_replicate;
+          options.max_replica_bytes = max_replica_bytes;
+          return Sketch::API::compare_index(sketches, path, max_distance,
+                                             num_threads, options);
+        }, py::arg("sketches"), py::arg("path"),
+        py::arg("max_distance") = 0.05, py::arg("num_threads") = 1,
+        py::kw_only(), py::arg("numa_replicate") = false,
+        py::arg("max_replica_bytes") = size_t(64) << 30,
+        py::call_guard<py::gil_scoped_release>());
+  bindNativeCompareIndex<Sketch::FastKMV>(m);
+  bindNativeCompareIndex<Sketch::FracMinHash>(m);
+  bindNativeCompareIndex<Sketch::HyperLogLog>(m);
+  bindNativeCompareIndex<Sketch::SetSketch>(m);
+  bindNativeCompareIndex<Sketch::ProbMinHash4>(m);
+  bindNativeCompareIndex<Sketch::BinDash>(m);
+  bindNativeCompareIndex<Sketch::Kssd>(m);
+
+  // Compatibility names keep their original explicit-index signatures.
+  m.def("compare_indexed", &Sketch::API::compareIndexed,
+        py::arg("index"), py::arg("max_distance") = 0.05,
+        py::arg("kmer_size") = 21, py::arg("num_threads") = 1,
+        py::call_guard<py::gil_scoped_release>());
+  m.def("compare_allpairs_to_tsv", &Sketch::API::compareAllPairsToTsv,
+        py::arg("sketches"), py::arg("path"), py::arg("max_distance") = 0.05,
+        py::arg("num_threads") = 1, py::call_guard<py::gil_scoped_release>());
+  m.def("compare_indexed_to_tsv", &Sketch::API::compareIndexedToTsv,
+        py::arg("index"), py::arg("path"), py::arg("max_distance") = 0.05,
+        py::arg("kmer_size") = 21, py::arg("num_threads") = 1,
+        py::call_guard<py::gil_scoped_release>());
+
   py::class_<Sketch::API::MultiSketchBuilder>(m, "MultiSketchBuilder")
     .def(py::init<std::vector<Sketch::API::SketchConfig>>(),
          py::arg("configs"))
@@ -1002,8 +1157,8 @@ PYBIND11_MODULE(rabbitsketch, m) {
   m.def("build_fastx", &Sketch::API::buildFastx,
         py::arg("path"), py::arg("configs"),
         py::call_guard<py::gil_scoped_release>());
-  m.def("build_fastx_files", &Sketch::API::buildFastxFiles,
-        py::arg("paths"), py::arg("configs"),
+  m.def("build_fastx_files", &Sketch::API::buildFastxFilesParallel,
+        py::arg("paths"), py::arg("configs"), py::arg("num_threads") = 1,
         py::call_guard<py::gil_scoped_release>());
 
   m.def("describe_fastkmv", [](const Sketch::FastKMV& sketch) {

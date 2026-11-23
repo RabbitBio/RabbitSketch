@@ -1,0 +1,48 @@
+name: Native batch API
+
+on:
+  push:
+    branches: [lib]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure C++ contract tests
+        run: >-
+          cmake -S . -B build-cpp -DCXXAPI=ON
+          -DRABBITSKETCH_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
+      - name: Build API tests
+        run: cmake --build build-cpp --parallel 2 --target sketch_batch_test fastx_parallel_test sketch_operations_test
+      - name: Test native API
+        run: ctest --test-dir build-cpp --output-on-failure -R '^(sketch_batch|fastx_parallel|sketch_operations)$'
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install binding dependency
+        run: python -m pip install pybind11==3.0.1
+      - name: Configure Python extension
+        run: >-
+          cmake -S . -B build-python -DCXXAPI=OFF -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF
+          -Dpybind11_DIR="$(python -m pybind11 --cmakedir)"
+      - name: Build Python extension
+        run: cmake --build build-python --parallel 2
+      - name: Test Python API
+        env:
+          RABBITSKETCH_TEST_PORTABLE_BASELINE: '1'
+        run: |
+          python tests/test_python_six_native.py build-python
+          python tests/test_fastx_python.py build-python

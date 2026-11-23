@@ -133,6 +133,21 @@ std::vector<BuildResult> buildFastxFiles(
     const std::vector<std::string>& paths,
     const std::vector<SketchConfig>& configs);
 
+/** Build independent files with at most min(paths.size(), num_threads) workers.
+ * Each worker uses the same buildFastx pipeline, including update/finalize.
+ * Results retain buildFastxFiles ordering: input files in order, file-level
+ * configs before record-level configs, and config order within each mode.
+ * Any collection-level config, or a stdin path ("-"), uses the original serial
+ * implementation for the complete request. num_threads must be positive;
+ * empty paths/configs retain buildFastxFiles' invalid_argument behavior.
+ * Exceptions are propagated after workers join, in input-file order; no
+ * partial result is returned. Without OpenMP the same interface runs serially.
+ */
+std::vector<BuildResult> buildFastxFilesParallel(
+    const std::vector<std::string>& paths,
+    const std::vector<SketchConfig>& configs,
+    int num_threads = 1);
+
 inline std::vector<BuildResult> buildFastx(
     const std::string& path,
     const std::vector<SketchConfig>& configs) {

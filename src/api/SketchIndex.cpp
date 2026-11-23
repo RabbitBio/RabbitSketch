@@ -2,9 +2,14 @@
 #include "InvertedIndex.h"
 
 #include <cmath>
+#include <atomic>
 #include <exception>
 #include <limits>
+#include <optional>
 #include <stdexcept>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace Sketch { namespace API {
 namespace {
@@ -105,6 +110,9 @@ SketchIndex::SketchIndex(std::vector<BuiltSketch> sketches, int num_threads, Num
 }
 
 size_t SketchIndex::size() const noexcept { return impl_->sketches.size(); }
+int SketchIndex::kmerSize() const noexcept {
+    return impl_->sketches.empty() ? 0 : impl_->sketches.front().metadata().kmer_size;
+}
 size_t SketchIndex::keyCount() const noexcept { return impl_->index->keyCount(); }
 size_t SketchIndex::postingCount() const noexcept { return impl_->index->totalPostings; }
 size_t SketchIndex::numaReplicaCount() const noexcept { return impl_->index->replicaCount(); }
@@ -171,6 +179,67 @@ std::vector<IndexMatch> SketchIndex::pairs(double min_similarity, int num_thread
     for (auto& row : rows)
         for (auto& match : row) result.push_back(std::move(match));
     return result;
+}
+
+uint64_t SketchIndex::visitPairs(
+    const std::function<void(const IndexMatch&)>& visitor,
+    double min_similarity, int num_threads) const {
+    validateThreshold(min_similarity);
+    if (num_threads < 1) throw std::invalid_argument("index thread count must be positive");
+    if (!visitor) throw std::invalid_argument("index pair visitor must not be empty");
+    if (size() == 0) return 0;
+    int workers = size() < static_cast<size_t>(num_threads)
+        ? static_cast<int>(size()) : num_threads;
+#ifndef _OPENMP
+    workers = 1;
+#endif
+    // Allocate before entering OpenMP so allocation failures cannot bypass a
+    // worksharing barrier. The same counters are reused for each worker's rows.
+    std::vector<std::unique_ptr<Counter>> counters;
+    counters.reserve(workers);
+    for (int i = 0; i < workers; ++i) counters.emplace_back(new Counter(size()));
+    std::vector<uint64_t> compared(workers, 0);
+    std::exception_ptr error;
+    std::atomic<bool> failed{false};
+    #pragma omp parallel num_threads(workers)
+    {
+        int worker = 0;
+#ifdef _OPENMP
+        worker = omp_get_thread_num();
+#endif
+        Counter& counter = *counters[worker];
+        std::optional<Impl::Index::Local> local;
+        try { local.emplace(impl_->index->local()); }
+        catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+            #pragma omp critical(rabbitsketch_index_visitor_error)
+            { if (!error) error = std::current_exception(); }
+        }
+        #pragma omp for schedule(dynamic, 1)
+        for (size_t sample = 0; sample < size(); ++sample) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+                impl_->collect(static_cast<uint32_t>(sample), counter, true, *local);
+                for (const uint32_t other : counter.touched) {
+                    if (failed.load(std::memory_order_relaxed)) break;
+                    auto result = impl_->sketches[sample].query(impl_->sketches[other], impl_->request);
+                    if (!result.estimate_available)
+                        throw std::logic_error("indexed query failed: " + result.plan.reason);
+                    ++compared[worker];
+                    if (result.value >= min_similarity)
+                        visitor(IndexMatch{static_cast<uint32_t>(sample), other, std::move(result)});
+                }
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+                #pragma omp critical(rabbitsketch_index_visitor_error)
+                { if (!error) error = std::current_exception(); }
+            }
+        }
+    }
+    if (error) std::rethrow_exception(error);
+    uint64_t total = 0;
+    for (const uint64_t count : compared) total += count;
+    return total;
 }
 
 SketchIndex indexDict(const std::vector<BuiltSketch>& sketches, int num_threads, NumaIndexOptions numa) {

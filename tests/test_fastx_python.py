@@ -2,6 +2,7 @@
 """End-to-end smoke test for the public Python FASTX build surface."""
 
 import gzip
+import os
 import pathlib
 import random
 import sys
@@ -55,7 +56,11 @@ def main() -> int:
     assert rs.__version__ == "2.0.0"
     runtime = rs.runtime_info()
     assert runtime.architecture
-    assert runtime.portable_baseline
+    assert isinstance(runtime.portable_baseline, bool)
+    expected_portable = os.environ.get("RABBITSKETCH_TEST_PORTABLE_BASELINE")
+    if expected_portable is not None:
+        assert expected_portable in {"0", "1"}, "expected portable baseline must be 0 or 1"
+        assert runtime.portable_baseline == (expected_portable == "1")
     assert runtime.selected_byte_path in {"scalar", "sse2", "avx2", "avx512bw"}
     assert runtime.selected_rank_path in {"scalar", "avx2", "avx512dq"}
 
