@@ -174,6 +174,23 @@ public:
                                     double card1, double card2,
                                     double base, uint32_t q);
 
+  /// Same native estimator, with a trusted upper bound on the number of joint
+  /// both-zero/both-saturated registers. For prevalidated immutable cores,
+  /// min(zero1,zero2)+min(saturated1,saturated2) is such a bound. This avoids
+  /// the second scan only when the >30% fallback is provably impossible.
+  static double jaccardFromCoresMLE(const uint8_t* c1, const uint8_t* c2, int m,
+                                    const double* baseInvPow, double factor,
+                                    double card1, double card2,
+                                    double base, uint32_t q, uint32_t jointExtremeUpperBound);
+
+  /// Native value, or -1 only when the native Brent solver's remaining interval
+  /// lies strictly below minimumJaccard. Fallback/degenerate cases retain their
+  /// native values. Callers must use a conservative inclusive-threshold inverse.
+  static double jaccardFromCoresMLEBounded(const uint8_t* c1, const uint8_t* c2, int m,
+                                    const double* baseInvPow, double factor,
+                                    double card1, double card2, double base, uint32_t q,
+                                    uint32_t jointExtremeUpperBound, double minimumJaccard);
+
   /**
    * SIMD-batched Jaccard with early abort using precomputed suffix sums.
    * Processes registers in SIMD chunks of @p tailStep, checking a tight

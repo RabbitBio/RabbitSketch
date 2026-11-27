@@ -405,7 +405,8 @@ namespace {
 // Searches min of f on [ax, cx]. Returns x* with |x* - true min| < tol*(|x*|+ZEPS).
 template <typename F>
 static double brent_minimize(F f, double ax, double cx,
-                             double tol = 1e-10, int max_iter = 200) {
+                             double tol = 1e-10, int max_iter = 200,
+                             double reject_below = 0.0) {
   const double GOLD = 0.3819660112501051;  // (3 - sqrt(5)) / 2
   const double ZEPS = 1e-12;
 
@@ -416,6 +417,10 @@ static double brent_minimize(F f, double ax, double cx,
   double d = 0.0, e = 0.0;
 
   for (int iter = 0; iter < max_iter; ++iter) {
+    // Follow precisely the native solver until its *entire remaining search
+    // interval* is inadmissible. All subsequent native iterates stay <= b;
+    // this is not an alternate estimator or a probabilistic rank filter.
+    if (b < reject_below) return -1.0;
     double xm = 0.5 * (a + b);
     double tol1 = tol * std::fabs(x) + ZEPS;
     double tol2 = 2.0 * tol1;
@@ -493,7 +498,9 @@ static double setsketch_mle_kernel(const uint8_t* __restrict__ c1,
                                    const double* __restrict__ baseInvPow,
                                    double factor,
                                    double card1, double card2,
-                                   double base, uint32_t q) {
+                                   double base, uint32_t q,
+                                   uint32_t joint_extreme_upper_bound = UINT32_MAX,
+                                   double minimum_jaccard = 0.0) {
   if (m <= 0) return 0.0;
   if (card1 <= 0.0 || card2 <= 0.0) return 0.0;
 
@@ -514,12 +521,14 @@ static double setsketch_mle_kernel(const uint8_t* __restrict__ c1,
   const uint8_t Q = static_cast<uint8_t>(q + 1);
   int n_both_zero = 0;
   int n_both_max  = 0;
-  for (int i = 0; i < m; ++i) {
-    if (c1[i] == 0 && c2[i] == 0)       n_both_zero++;
-    else if (c1[i] == Q && c2[i] == Q)  n_both_max++;
-  }
-  if ((n_both_zero + n_both_max) * 10 > m * 3) {
-    return SetSketch::jaccardFromCores(c1, c2, m, baseInvPow, factor, card1, card2);
+  if (uint64_t(joint_extreme_upper_bound) * 10 > uint64_t(m) * 3) {
+    for (int i = 0; i < m; ++i) {
+      if (c1[i] == 0 && c2[i] == 0)       n_both_zero++;
+      else if (c1[i] == Q && c2[i] == Q)  n_both_max++;
+    }
+    if ((n_both_zero + n_both_max) * 10 > m * 3) {
+      return SetSketch::jaccardFromCores(c1, c2, m, baseInvPow, factor, card1, card2);
+    }
   }
 
   // 4) MLE objective: minimize −logL(J).
@@ -566,7 +575,8 @@ static double setsketch_mle_kernel(const uint8_t* __restrict__ c1,
   double hi = std::max(EPS * 2.0, j_max - EPS);
   if (hi <= lo) return 0.0;
 
-  double j_hat = brent_minimize(neg_logL, lo, hi, 1e-10, 200);
+  double j_hat = brent_minimize(neg_logL, lo, hi, 1e-10, 200, minimum_jaccard);
+  if (j_hat == -1.0) return -1.0;
   if (std::isnan(j_hat) || j_hat < 0.0) j_hat = 0.0;
   if (j_hat > j_max)                    j_hat = j_max;
   return j_hat;
@@ -594,6 +604,26 @@ double SetSketch::jaccardFromCoresMLE(
 {
   return setsketch_mle_kernel(c1, c2, m, baseInvPow, factor,
                               card1, card2, base, q);
+}
+
+double SetSketch::jaccardFromCoresMLE(
+    const uint8_t* c1, const uint8_t* c2, int m,
+    const double* baseInvPow, double factor,
+    double card1, double card2, double base, uint32_t q,
+    uint32_t jointExtremeUpperBound)
+{
+  return setsketch_mle_kernel(c1, c2, m, baseInvPow, factor,
+                             card1, card2, base, q, jointExtremeUpperBound);
+}
+
+double SetSketch::jaccardFromCoresMLEBounded(
+    const uint8_t* c1, const uint8_t* c2, int m,
+    const double* baseInvPow, double factor,
+    double card1, double card2, double base, uint32_t q,
+    uint32_t jointExtremeUpperBound, double minimumJaccard)
+{
+  return setsketch_mle_kernel(c1, c2, m, baseInvPow, factor, card1, card2,
+                             base, q, jointExtremeUpperBound, minimumJaccard);
 }
 
 SetSketch SetSketch::project(uint32_t target_precision) const {
