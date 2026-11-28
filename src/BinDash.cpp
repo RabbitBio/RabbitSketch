@@ -207,18 +207,40 @@ void BinDash::densify() {
 
 void BinDash::packBits() {
     if (usigs_.size() != static_cast<size_t>(sketchsize64_) * bbits_)
-        usigs_.assign(static_cast<size_t>(sketchsize64_) * bbits_, 0ULL);
-    else
-        std::fill(usigs_.begin(), usigs_.end(), 0ULL);
+        usigs_.resize(static_cast<size_t>(sketchsize64_) * bbits_);
+    packBitsInto(usigs_.data(), nullptr);
+}
+
+void BinDash::packBitsInto(uint64_t* packed, uint16_t* values) const {
+    std::fill_n(packed, static_cast<size_t>(sketchsize64_) * bbits_, 0ULL);
     const uint32_t bb = bbits_;
     for (uint32_t signidx = 0; signidx < nbins_; signidx++) {
         uint64_t sign = signs_[signidx];
+        if (values) values[signidx] = static_cast<uint16_t>(sign);
         uint32_t leftshift = signidx % 64;
         for (uint32_t b = 0; b < bb; b++) {
             uint64_t bit = (sign >> b) & 1ULL;
-            usigs_[signidx / 64 * bb + b] |= (bit << leftshift);
+            packed[signidx / 64 * bb + b] |= (bit << leftshift);
         }
     }
+}
+
+void BinDash::reset() {
+    signs_.resize(nbins_);
+    std::fill(signs_.begin(), signs_.end(), UINT64_MAX);
+    usigs_.clear();
+    raw_nonempty_ = 0;
+    finalized_ = false;
+}
+
+void BinDash::finishInto(uint16_t* values, uint64_t* packed) {
+    if (finalized_)
+        throw std::logic_error("BinDash::finishInto requires an unsealed builder");
+    if (bbits_ != 16 || !values || !packed)
+        throw std::invalid_argument("BinDash::finishInto requires 16-bit output buffers");
+    densify();
+    packBitsInto(packed, values);
+    reset();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

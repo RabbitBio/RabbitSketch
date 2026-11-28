@@ -67,6 +67,13 @@ public:
     void finalize();
     bool isSealed() const noexcept { return finalized_; }
 
+    // Fused 16-bit construction: emit densified values and native packed words
+    // directly to caller-owned buffers (getNumBins()/getNumWords() elements).
+    // Consume the current input and reset for the next genome, reusing the
+    // minimum-hash buffer. No packed sketch is retained in this object.
+    void finishInto(uint16_t* values, uint64_t* packed);
+    void reset();
+
     /**
      * Estimated Jaccard similarity in [0, 1].
      * Triggers finalization on first call.
@@ -142,6 +149,7 @@ private:
     void ensureFinalized() const;
     void densify();
     void packBits();
+    void packBitsInto(uint64_t* packed, uint16_t* values) const;
     double cardinalityEstimate() const;
 };
 
