@@ -163,6 +163,9 @@ Python also accepts a homogeneous list of finalized native `FastKMV`,
 collection must use compatible parameters. HLL and SetSketch require witnesses
 for indexing, and their candidate generation can omit matching pairs.
 
+For runnable Python examples covering all six algorithms and the indexed
+benchmark used with RefSeq, see the [Python benchmark drivers](benchmarks/python_cpp/README.md).
+
 The TSV contains `left`, `right`, `similarity`, and `distance`; indices refer to
 the input order. Only Mash distances strictly below `max_distance` are written.
 Output rows may arrive in any order, and the streaming call retains no global
